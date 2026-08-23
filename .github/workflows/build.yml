@@ -1,0 +1,214 @@
+name: Build OWMEN Driver + Package Release
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:   # manual trigger button on GitHub UI
+
+jobs:
+  build-driver:
+    runs-on: windows-2022   # GitHub's free Windows Server 2022 runner
+                             # ships with VS2022 + MSVC already installed
+
+    steps:
+      # ── 1. Checkout repo ──────────────────────────────────────
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── 2. Install WDK 26100 ──────────────────────────────────
+      #    winget is available on windows-2022 runners
+      - name: Install Windows Driver Kit
+        shell: pwsh
+        run: |
+          Write-Host "Downloading WDK 26100..."
+          $wdkUrl = "https://go.microsoft.com/fwlink/?linkid=2249371"
+          $wdkMsi = "$env:TEMP\wdksetup.exe"
+          Invoke-WebRequest -Uri $wdkUrl -OutFile $wdkMsi -UseBasicParsing
+          Write-Host "Installing WDK silently..."
+          Start-Process -FilePath $wdkMsi -ArgumentList "/quiet /norestart" -Wait
+          Write-Host "WDK install complete"
+
+      # ── 3. Set up MSVC x64 environment ───────────────────────
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # ── 4. Compile driver ─────────────────────────────────────
+      - name: Compile owmen_filter.sys
+        shell: cmd
+        run: |
+          :: Detect WDK version installed
+          set WDK_BASE=C:\Program Files (x86)\Windows Kits\10
+          set WDK_VER=
+          for /d %%V in ("%WDK_BASE%\Include\*") do (
+            if exist "%%V\km\ntddk.h" set WDK_VER=%%~nxV
+          )
+          echo Detected WDK version: %WDK_VER%
+          if "%WDK_VER%"=="" (
+            echo ERROR: WDK not found
+            exit /b 1
+          )
+
+          set INC=/I"%WDK_BASE%\Include\%WDK_VER%\km" /I"%WDK_BASE%\Include\%WDK_VER%\shared"
+          set DEFS=/D_AMD64_ /DAMD64 /D_WIN64 /DNTDDI_VERSION=0x0A000000 /D_NDEBUG
+          set CFLAGS=/nologo /W3 /WX- /Od /Zi /Gy /GS- /EHs-c- /GR- /kernel /Zp8
+          set CFLAGS=%CFLAGS% /wd4201 /wd4214 /wd4324 /wd4100 /wd4054 /wd4055
+
+          echo Compiling...
+          cl.exe %CFLAGS% %INC% %DEFS% /c driver\owmen_filter_v41.cpp /Fo:owmen_filter_v41.obj
+          if %errorlevel% neq 0 exit /b 1
+
+          set LIB_PATH=%WDK_BASE%\Lib\%WDK_VER%\km\x64
+          set LFLAGS=/nologo /SUBSYSTEM:NATIVE /DRIVER:WDM /NODEFAULTLIB
+          set LFLAGS=%LFLAGS% /ENTRY:GsDriverEntry /MERGE:.rdata=.text
+          set LFLAGS=%LFLAGS% /DEBUG /PDB:owmen_filter.pdb
+          set KLIBS="%LIB_PATH%\ntoskrnl.lib" "%LIB_PATH%\hal.lib" "%LIB_PATH%\wdm.lib" "%LIB_PATH%\ntstrsafe.lib" "%LIB_PATH%\BufferOverflowK.lib"
+
+          echo Linking...
+          link.exe %LFLAGS% /OUT:owmen_filter.sys owmen_filter_v41.obj %KLIBS%
+          if %errorlevel% neq 0 exit /b 1
+
+          echo Build succeeded: owmen_filter.sys
+          dir owmen_filter.sys
+
+      # ── 5. Self-sign with test certificate ───────────────────
+      - name: Self-sign driver
+        shell: pwsh
+        run: |
+          $certName = "OwmenTestCert"
+
+          # Create self-signed code signing cert in memory
+          $cert = New-SelfSignedCertificate `
+            -DnsName $certName `
+            -CertStoreLocation "Cert:\LocalMachine\My" `
+            -KeyUsage DigitalSignature `
+            -Type CodeSigningCert `
+            -HashAlgorithm SHA256 `
+            -NotAfter (Get-Date).AddYears(10)
+
+          Write-Host "Certificate thumbprint: $($cert.Thumbprint)"
+
+          # Export cert to .cer for user to install
+          Export-Certificate -Cert $cert `
+            -FilePath "OwmenTestCert.cer" -Type CERT | Out-Null
+
+          # Sign the .sys with signtool
+          $signtool = Get-ChildItem `
+            "C:\Program Files (x86)\Windows Kits\10\bin" `
+            -Recurse -Filter "signtool.exe" |
+            Where-Object { $_.FullName -match "x64" } |
+            Select-Object -First 1 -ExpandProperty FullName
+
+          Write-Host "SignTool: $signtool"
+
+          & $signtool sign `
+            /v `
+            /sha1 $cert.Thumbprint `
+            /fd SHA256 `
+            /tr "http://timestamp.digicert.com" `
+            /td SHA256 `
+            owmen_filter.sys
+
+          Write-Host "Driver signed successfully"
+
+      # ── 6. Bundle everything into a zip ──────────────────────
+      - name: Bundle release zip
+        shell: pwsh
+        run: |
+          $out = "OWMEN_Release"
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+
+          # Driver files
+          Copy-Item "owmen_filter.sys"   "$out\"
+          Copy-Item "OwmenTestCert.cer"  "$out\"
+
+          # Python spoofer
+          Copy-Item "spoofer\owmen_spoofer_v43.py" "$out\"
+
+          # README with plug-n-play instructions
+          @"
+OWMEN SPOOFER — Plug & Play Package
+════════════════════════════════════
+
+CONTENTS
+  owmen_filter.sys      Kernel driver (pre-built, self-signed)
+  OwmenTestCert.cer     Test certificate (install this first)
+  owmen_spoofer_v43.py  Main spoofer script
+
+FIRST TIME SETUP  (do this once)
+─────────────────────────────────
+1. Enable test signing — open CMD as Administrator:
+     bcdedit /set testsigning on
+   Reboot your PC.
+
+2. Install the certificate — double-click OwmenTestCert.cer
+     → Install Certificate
+     → Local Machine
+     → Place all certificates in: Trusted Root Certification Authorities
+     → OK
+   Repeat and also install to: Trusted Publishers
+
+3. Done. From now on just run STEP 2 below every session.
+
+EVERY SESSION
+─────────────
+1. Right-click owmen_spoofer_v43.py → Run as Administrator
+2. Press E → 2 → Enter (loads owmen_filter.sys from this folder)
+3. Press 1 (Temporary) or 2 (Permanent)
+4. Launch FiveM with fresh Rockstar + CFX account + VPN
+
+UNINSTALL
+─────────
+Run the spoofer → press D (Self-Destruct) to remove all traces.
+Or manually:  sc stop OwmenFilter && sc delete OwmenFilter
+Then disable test signing:  bcdedit /set testsigning off  + reboot
+"@ | Set-Content "$out\README.txt" -Encoding UTF8
+
+          Compress-Archive -Path "$out\*" -DestinationPath "OWMEN_Release.zip" -Force
+          Write-Host "Package ready: OWMEN_Release.zip"
+          Get-Item "OWMEN_Release.zip" | Select-Object Name, Length
+
+      # ── 7. Upload as GitHub Release artifact ─────────────────
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OWMEN-Release
+          path: |
+            OWMEN_Release.zip
+            owmen_filter.sys
+            OwmenTestCert.cer
+          retention-days: 90
+
+      # ── 8. Create GitHub Release on main push ────────────────
+      - name: Create GitHub Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "build-${{ github.run_number }}"
+          name: "OWMEN v4.3 — Build ${{ github.run_number }}"
+          body: |
+            ## OWMEN Spoofer — Plug & Play Release
+
+            **Auto-built from source by GitHub Actions.**
+
+            ### Download
+            → `OWMEN_Release.zip` contains everything, just follow README.txt
+
+            ### What's included
+            - `owmen_filter.sys` — pre-compiled, self-signed kernel driver
+            - `OwmenTestCert.cer` — install this before loading the driver
+            - `owmen_spoofer_v43.py` — main spoofer (hang-proof, progress bar)
+            - `README.txt` — step by step setup
+
+            ### Spoofs intercepted at kernel level
+            - Disk serial (`IOCTL_STORAGE_QUERY_PROPERTY`)
+            - Motherboard / SMBIOS (`GetSystemFirmwareTable RSMB`)
+            - TPM EK hash (TBS IOCTL dispatch)
+            - MAC address (registry + NIC cycle)
+            - Volume serials, GPU PnP, MachineGuid, DigitalProductId
+          files: OWMEN_Release.zip
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
